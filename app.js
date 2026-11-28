@@ -49,6 +49,7 @@ const tutorById = id => C().tutors.find(t => t.id === id);
 const allAtt = () => Object.values(S.att).flat();
 const allPay = () => Object.values(S.pay).flatMap(p => p.pay || []);
 const allExp = () => Object.values(S.pay).flatMap(p => p.exp || []);
+const fileUrl = f => /^https?:/.test(f) ? f : '/_blob/' + f;
 const DSHORT = ['Min', 'Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab'];
 const hasScore = x => x.score !== null && x.score !== undefined && x.score !== '';
 // Nilai dan modul datang dari dua sumber: catatan pertemuan (absensi) dan entri nilai lepas.
@@ -59,6 +60,55 @@ const allGrades = () => [
 const allNotes = () => Object.values(S.pay).flatMap(p => p.notes || []);
 const noteOf = (sid, ym) => allNotes().find(n => n.studentId === sid && n.ym === ym);
 function pyear(y) { return (S.pay[y] ||= { pay: [], exp: [] }); }
+
+
+/* ===== mode server (Vercel): data disimpan lewat /api, bukan penyimpanan halaman Claude ===== */
+let SERVER = false;
+const API = { token: '' };
+async function ping() {
+  try { const r = await fetch('/api/ping', { cache: 'no-store' }); if (!r.ok) return false; const j = await r.json(); return !!(j && j.ok && j.configured); } catch (e) { return false; }
+}
+async function apiCall(method, url, body, raw) {
+  const r = await fetch(url, { method, headers: { Authorization: 'Bearer ' + API.token, ...(raw ? { 'Content-Type': raw.type } : body ? { 'Content-Type': 'application/json' } : {}) }, body: raw ? raw.data : body ? JSON.stringify(body) : undefined });
+  if (r.status === 401) { store.del('fsc-token'); API.token = ''; authed = false; showLogin('Sesi berakhir. Silakan masuk lagi.'); const e = new Error('401'); e.code = 'auth'; throw e; }
+  if (!r.ok) { const e = new Error(String(r.status)); e.status = r.status; throw e; }
+  return r.json();
+}
+function makeServerDb() {
+  const snap = (path, d) => ({ id: path.split('/').pop(), exists: d !== undefined && d !== null, data: () => d, metadata: { fromCache: false } });
+  const docRef = path => ({
+    onSnapshot(next, err) { apiCall('GET', '/api/data?key=' + encodeURIComponent(path)).then(j => next(snap(path, j.exists ? j.data : undefined))).catch(e => err && err(e)); return () => { }; },
+    set: d => apiCall('PUT', '/api/data', { key: path, value: d }),
+    delete: () => apiCall('DELETE', '/api/data?key=' + encodeURIComponent(path))
+  });
+  return {
+    doc: docRef,
+    collection: c => ({
+      onSnapshot(next, err) { apiCall('GET', '/api/data?prefix=' + encodeURIComponent(c)).then(j => next({ docs: j.docs.map(x => ({ id: x.id, exists: true, data: () => x.data })), metadata: { fromCache: false } })).catch(e => err && err(e)); return () => { }; }
+    })
+  };
+}
+async function shrinkImage(file) {
+  if (!/^image\/(jpeg|png|webp)$/.test(file.type) || file.size < 1.5 * 1024 * 1024) return file;
+  const bmp = await createImageBitmap(file), k = Math.min(1, 1800 / Math.max(bmp.width, bmp.height));
+  const cv = document.createElement('canvas'); cv.width = Math.round(bmp.width * k); cv.height = Math.round(bmp.height * k);
+  cv.getContext('2d').drawImage(bmp, 0, 0, cv.width, cv.height);
+  const blob = await new Promise(r => cv.toBlob(r, 'image/jpeg', 0.82));
+  return blob || file;
+}
+const serverAssets = {
+  async upload(file) {
+    const f = await shrinkImage(file);
+    if (f.size > 4.3 * 1024 * 1024) { const e = new Error('besar'); e.code = 'too_large'; throw e; }
+    const type = f.type || (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : '');
+    if (!['application/pdf', 'image/jpeg', 'image/png', 'image/webp'].includes(type)) { const e = new Error('jenis'); e.code = 'unsupported_type'; throw e; }
+    const j = await apiCall('POST', '/api/upload?name=' + encodeURIComponent(file.name || 'modul'), null, { type, data: f });
+    return { id: j.url };
+  },
+  async delete(ref) { if (/^https?:/.test(ref)) await apiCall('DELETE', '/api/upload?url=' + encodeURIComponent(ref)); return { deleted: true }; }
+};
+// Unduh berkas biasa (di luar halaman Claude, unduhan lewat tautan berfungsi normal)
+const fileDownloads = { async save({ filename, data }) { const a = document.createElement('a'); a.href = URL.createObjectURL(data); a.download = filename; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000); } };
 
 /* ===== persistence ===== */
 // Baca data yang sudah dikonfirmasi penyimpanan (bukan salinan cache yang mungkin kosong).
@@ -114,9 +164,12 @@ async function load() {
   let ls = null;
   try { ls = JSON.parse(localStorage.getItem(LS) || 'null'); } catch (e) { }
   const withTimeout = (p, ms) => Promise.race([p, new Promise(r => setTimeout(() => r(null), ms))]);
-  try { db = window.claude?.use ? await withTimeout(window.claude.use('db'), 6000) : null; } catch (e) { db = null; }
-  try { downloads = window.claude?.use ? await withTimeout(window.claude.use('downloads'), 3000) : null; } catch (e) { downloads = null; }
-  try { assetsCap = window.claude?.use ? await withTimeout(window.claude.use('assets'), 3000) : null; } catch (e) { assetsCap = null; }
+  if (SERVER) { db = makeServerDb(); downloads = fileDownloads; assetsCap = serverAssets; }
+  else {
+    try { db = window.claude?.use ? await withTimeout(window.claude.use('db'), 6000) : null; } catch (e) { db = null; }
+    try { downloads = window.claude?.use ? await withTimeout(window.claude.use('downloads'), 3000) : (window.claude ? null : fileDownloads); } catch (e) { downloads = null; }
+    try { assetsCap = window.claude?.use ? await withTimeout(window.claude.use('assets'), 3000) : null; } catch (e) { assetsCap = null; }
+  }
   if (db) {
     try {
       const c = await fresh(db.doc('d/core')); if (!c) throw 0;
@@ -280,7 +333,18 @@ function showLogin(msg) {
   const f = $('#login input'); if (f) f.focus();
 }
 function hideLogin() { $('#login').innerHTML = ''; document.body.classList.remove('locked'); }
+async function serverLogin(f) {
+  const user = (f.get('user') || '').toString(), pw = (f.get('pw') || '').toString();
+  let r;
+  try { r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user, pw }) }); }
+  catch (e) { showLogin('Tidak bisa terhubung ke server. Periksa internet kamu.'); return; }
+  if (r.status === 401) { showLogin('Username atau password salah.'); return; }
+  if (!r.ok) { showLogin('Server belum siap. Coba lagi sebentar.'); return; }
+  API.token = (await r.json()).token; authed = true; store.set('fsc-token', API.token, !!f.get('keep'));
+  hideLogin(); setSync('saving'); await loadSafe(); render();
+}
 async function doLogin(f) {
+  if (SERVER) return serverLogin(f);
   const user = (f.get('user') || '').toString(), pw = (f.get('pw') || '').toString(), a = authOf();
   if (fails >= 3) await new Promise(r => setTimeout(r, Math.min(fails, 8) * 700));
   let ok = false;
@@ -369,7 +433,7 @@ VIEWS.absensi = () => {
     const r = recs.find(x => x.studentId === s.id), st = r?.status;
     const b = (k, l) => `<button class="${k[0]}" aria-pressed="${st === k}" data-act="att" data-id="${s.id}" data-s="${k}">${l}</button>`;
     const held = st === 'hadir' || st === 'pengganti';
-    const info = held && r && (r.materi || hasScore(r) || r.file) ? `<div class="small" style="flex-basis:100%;padding-left:58px"><strong>${esc(r.materi || 'Materi belum diisi')}</strong>${hasScore(r) ? ` · nilai <strong>${esc(r.score)}</strong>` : ''}${r.file ? ` · <a href="/_blob/${esc(r.file)}" target="_blank" rel="noopener">buka modul</a>` : ''}</div>` : '';
+    const info = held && r && (r.materi || hasScore(r) || r.file) ? `<div class="small" style="flex-basis:100%;padding-left:58px"><strong>${esc(r.materi || 'Materi belum diisi')}</strong>${hasScore(r) ? ` · nilai <strong>${esc(r.score)}</strong>` : ''}${r.file ? ` · <a href="${esc(fileUrl(r.file))}" target="_blank" rel="noopener">buka modul</a>` : ''}</div>` : '';
     return `<div class="item" style="flex-wrap:wrap${hol ? ';opacity:.55' : ''}"><div class="av">${esc(initials(s.name))}</div><div class="meta"><b>${esc(s.name)}</b><span class="muted small">${esc(times[s.id] || 'Di luar jadwal')}${tutorById(s.tutorId) ? ' · ' + esc(tutorById(s.tutorId).name) : ''}</span></div>${held ? `<button class="btn ${r && (r.materi || hasScore(r) || r.file) ? 'ghost' : ''} sm" data-act="meet" data-id="${s.id}">${r && (r.materi || hasScore(r) || r.file) ? 'Ubah materi & nilai' : 'Isi materi & nilai'}</button>` : ''}
     <div class="seg" role="group" aria-label="Status ${esc(s.name)}">${b('hadir', 'Hadir')}${b('pengganti', 'Pengganti')}${b('izin', 'Izin')}${b('alpa', 'Alpa')}${b('libur', 'Libur')}</div>${info}</div>`;
   }).join('') : '<div class="card empty"><p>Tidak ada jadwal di hari ini. Tambahkan siswa dari daftar di bawah bila ada les pengganti.</p></div>'}</div>
@@ -406,7 +470,7 @@ VIEWS.nilai = () => {
   const rows = sts.map(s => { const g = allGrades().filter(x => x.studentId === s.id && hasS(x)); const gm = g.filter(x => x.date.startsWith(m)); const avg = a => a.length ? Math.round(a.reduce((t, x) => t + num(x.score), 0) / a.length) : null; return { s, n: g.length, all: avg(g), mo: avg(gm), note: noteOf(s.id, m) }; });
   return head + `<div class="card" style="margin-bottom:16px"><h2 style="margin-bottom:8px">Ringkasan ${fmonth(m)}</h2><div style="overflow:auto"><table><thead><tr><th>Siswa</th><th class="r">Rata-rata bulan ini</th><th class="r">Keseluruhan</th><th>Catatan guru</th></tr></thead><tbody>${rows.map(r => `<tr><td>${esc(r.s.name)}</td><td class="r">${r.mo === null ? '-' : `<span class="badge ${tone(r.mo)}">${r.mo}</span>`}</td><td class="r">${r.all === null ? '-' : r.all}</td><td><button class="btn ${r.note ? 'ghost' : ''} sm" data-act="editNote" data-id="${r.s.id}">${r.note ? 'Ubah catatan' : 'Isi catatan'}</button></td></tr>`).join('')}</tbody></table></div></div>
   <div class="field" style="max-width:340px"><label for="gsel">Tampilkan nilai dan modul</label><select id="gsel">${opts(sts.map(s => [s.id, s.name]), ui.gs, 'Semua siswa')}</select></div>
-  <div class="list">${all.length ? all.map(g => `<div class="item" style="flex-wrap:wrap">${hasS(g) ? `<span class="badge ${tone(num(g.score))}" style="font-size:1rem;min-width:44px;justify-content:center">${esc(g.score)}</span>` : '<span class="badge" style="min-width:44px;justify-content:center">Modul</span>'}<div class="meta"><b>${esc(studentById(g.studentId)?.name || 'Siswa dihapus')}</b><span class="muted small">${fdate(g.date)} · ${esc(g.subject)}${g.topic ? ' · ' + esc(g.topic) : ''}${g.note ? ' · ' + esc(g.note) : ''}</span></div>${g.file ? `<a class="btn ghost sm" href="/_blob/${esc(g.file)}" target="_blank" rel="noopener">Buka modul</a>` : ''}<button class="btn danger sm" data-act="delGrade" data-id="${g.id}" aria-label="Hapus">Hapus</button></div>`).join('') : '<div class="card empty"><p>Belum ada nilai atau modul tercatat.</p></div>'}</div>`;
+  <div class="list">${all.length ? all.map(g => `<div class="item" style="flex-wrap:wrap">${hasS(g) ? `<span class="badge ${tone(num(g.score))}" style="font-size:1rem;min-width:44px;justify-content:center">${esc(g.score)}</span>` : '<span class="badge" style="min-width:44px;justify-content:center">Modul</span>'}<div class="meta"><b>${esc(studentById(g.studentId)?.name || 'Siswa dihapus')}</b><span class="muted small">${fdate(g.date)} · ${esc(g.subject)}${g.topic ? ' · ' + esc(g.topic) : ''}${g.note ? ' · ' + esc(g.note) : ''}</span></div>${g.file ? `<a class="btn ghost sm" href="${esc(fileUrl(g.file))}" target="_blank" rel="noopener">Buka modul</a>` : ''}<button class="btn danger sm" data-act="delGrade" data-id="${g.id}" aria-label="Hapus">Hapus</button></div>`).join('') : '<div class="card empty"><p>Belum ada nilai atau modul tercatat.</p></div>'}</div>`;
 };
 
 VIEWS.rapor = () => {
@@ -477,7 +541,7 @@ VIEWS.pengaturan = () => {
     ${field('Template pesan laporan dan tagihan', `<textarea name="template" style="min-height:230px">${esc(s.template)}</textarea>`, 'Kata kunci: {ortu} {nama} {bulan} {lembaga} {kehadiran} {materi} {nilai} {catatan} {nominal} {rincian} {rekening}')}
     <div class="row"><button class="btn" type="submit">Simpan pengaturan</button><button class="btn ghost" type="button" data-act="resetTpl">Kembalikan template awal</button></div></form>
   <div class="grid" style="align-content:start">
-    <div class="card"><h2 style="margin-bottom:6px">Keamanan</h2><p class="muted small" style="margin-bottom:12px">Username saat ini: <b>${esc(authOf().user)}</b></p><div class="row"><button class="btn ghost" data-act="changePw">Ganti username / password</button><button class="btn ghost" data-act="logout">Keluar</button></div></div>
+    <div class="card"><h2 style="margin-bottom:6px">Keamanan</h2>${SERVER ? '<p class="muted small" style="margin-bottom:12px">Login dikelola di server. Untuk mengganti username atau password, ubah <b>APP_USER</b> dan <b>APP_PASSWORD</b> di pengaturan Vercel, lalu deploy ulang.</p>' : `<p class="muted small" style="margin-bottom:12px">Username saat ini: <b>${esc(authOf().user)}</b></p>`}<div class="row">${SERVER ? '' : '<button class="btn ghost" data-act="changePw">Ganti username / password</button>'}<button class="btn ghost" data-act="logout">Keluar</button></div></div>
     <div class="card"><h2 style="margin-bottom:6px">Cadangan data</h2><p class="muted small" style="margin-bottom:12px">Simpan salinan data siswa, absensi, nilai, dan tagihan secara berkala.</p>
       <div class="row">${downloads ? '<button class="btn" data-act="backup">Unduh cadangan</button>' : ''}<button class="btn ghost" data-act="copyBackup">Salin data</button><button class="btn ghost" data-act="restore">Pulihkan</button></div></div>
     <div class="card"><h2 style="margin-bottom:6px">Hapus semua data</h2><p class="muted small" style="margin-bottom:12px">Menghapus seluruh siswa, tutor, absensi, nilai, dan tagihan. Tidak bisa dibatalkan.</p><button class="btn danger" data-act="wipe">Hapus semua data</button></div>
@@ -563,7 +627,7 @@ function reportModal(id) {
   const link = waLink(st.wa, text);
   openModal(`Laporan ${st.name}`, `<p class="muted" style="margin-bottom:12px">${fmonth(m)} · ${esc(st.parent || 'Orang tua belum diisi')}</p>
   <div class="card" style="margin-bottom:12px"><h3 style="margin-bottom:8px">Kehadiran</h3><p class="small muted" style="margin-bottom:8px">${c.hadir} hadir dari ${c.total} jadwal${c.ganti ? ', ' + c.ganti + ' pengganti' : ''}${c.izin ? ', ' + c.izin + ' izin' : ''}${c.alpa ? ', ' + c.alpa + ' alpa' : ''}${c.libur ? ', ' + c.libur + ' libur' : ''}</p><div class="row">${c.rows.length ? c.rows.map(r => `<span class="badge ${stat[r.status][0]}">${fdate(r.date).slice(0, -5)} · ${stat[r.status][1]}</span>`).join('') : '<span class="muted small">Belum ada jadwal.</span>'}</div></div>
-  <div class="card" style="margin-bottom:12px"><h3 style="margin-bottom:8px">Materi per pertemuan</h3>${monthMeetings(st, m).filter(o => o.status === 'hadir' || o.status === 'pengganti').map(o => { const r = o.rec || {}; return `<div class="row small" style="padding:4px 0;align-items:flex-start"><span style="min-width:74px">${fdate(o.date).slice(0, -5)}</span><span class="sp">${esc(r.materi || 'Materi belum diisi')}${r.file ? ` · <a href="/_blob/${esc(r.file)}" target="_blank" rel="noopener">modul</a>` : ''}</span><b>${hasScore(r) ? esc(r.score) : ''}</b></div>`; }).join('') || '<p class="muted small">Belum ada pertemuan hadir. Isi materi dari menu Absensi.</p>'}</div>
+  <div class="card" style="margin-bottom:12px"><h3 style="margin-bottom:8px">Materi per pertemuan</h3>${monthMeetings(st, m).filter(o => o.status === 'hadir' || o.status === 'pengganti').map(o => { const r = o.rec || {}; return `<div class="row small" style="padding:4px 0;align-items:flex-start"><span style="min-width:74px">${fdate(o.date).slice(0, -5)}</span><span class="sp">${esc(r.materi || 'Materi belum diisi')}${r.file ? ` · <a href="${esc(fileUrl(r.file))}" target="_blank" rel="noopener">modul</a>` : ''}</span><b>${hasScore(r) ? esc(r.score) : ''}</b></div>`; }).join('') || '<p class="muted small">Belum ada pertemuan hadir. Isi materi dari menu Absensi.</p>'}</div>
   <div class="card" style="margin-bottom:12px"><h3 style="margin-bottom:8px">Capaian nilai${avg !== null ? ` · rata-rata ${avg}` : ''}</h3>${g.length ? g.map(x => `<div class="row small" style="padding:3px 0"><span class="sp">${fdate(x.date)} · ${esc(x.subject)}${x.topic ? ' (' + esc(x.topic) + ')' : ''}</span><b>${x.score === null || x.score === undefined || x.score === '' ? 'Modul' : esc(x.score)}</b></div>`).join('') : '<p class="muted small">Belum ada nilai bulan ini.</p>'}</div>
   <div class="card" style="margin-bottom:12px"><div class="row" style="margin-bottom:6px"><h3>Catatan guru</h3><span class="sp"></span><button class="btn ghost sm" data-act="editNote" data-id="${id}">${noteOf(id, m) ? 'Ubah' : 'Isi catatan'}</button></div>${[['Perkembangan', n.progress], ['Kelebihan', n.strength], ['Perlu ditingkatkan', n.improve], ['Saran di rumah', n.advice]].filter(x => x[1]).map(x => `<p class="small"><b>${x[0]}:</b> ${esc(x[1])}</p>`).join('') || '<p class="muted small">Belum ada catatan bulan ini.</p>'}</div>
   <div class="card" style="margin-bottom:16px"><h3 style="margin-bottom:6px">Tagihan</h3><p><b>${rp(inv ? inv.amount : c.amount)}</b> ${inv ? (inv.status === 'lunas' ? '<span class="badge ok">Lunas</span>' : '<span class="badge warn">Belum bayar</span>') : '<span class="badge">Belum dibuat</span>'}</p>${c.libur ? `<p class="small muted">${rp(c.fee)} x ${c.held}/${c.total} pertemuan</p>` : ''}</div>
@@ -619,7 +683,7 @@ function shiftMonth(d) { const [y, m] = ui.month.split('-').map(Number); const x
 
 const ACT = {
   close: closeModal,
-  logout: () => { store.del('fsc-auth'); authed = false; closeModal(); render(); },
+  logout: () => { store.del('fsc-auth'); store.del('fsc-token'); API.token = ''; authed = false; closeModal(); render(); },
   changePw: () => openModal('Ganti username dan password', `<form data-form="password">${field('Password saat ini', '<input type="password" name="cur" required autocomplete="current-password">')}${field('Username baru', `<input type="text" name="user" required autocapitalize="none" value="${esc(authOf().user)}">`)}${field('Password baru', '<input type="password" name="pw" required minlength="6" autocomplete="new-password">', 'Minimal 6 karakter.')}<div class="row"><button class="btn" type="submit">Simpan</button><button class="btn ghost" type="button" data-act="close">Batal</button></div></form>`),
   ovclose: (e) => { if (e.target.classList.contains('ov')) closeModal(); },
   askyes: () => { const f = ask.fn; closeModal(); f && f(); },
@@ -857,13 +921,18 @@ document.addEventListener('change', e => {
 });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
 
+async function loadSafe() {
+  try { await load(); } catch (e) { try { normalizeCore(); } catch (e2) { } mode = db ? 'db' : 'local'; setSync('ok'); }
+}
 (async function init() {
   $('#view').innerHTML = '<div class="empty"><img src="mark-brown.png" alt=""><p>Memuat data…</p></div>';
   setSync('saving');
-  try { await load(); } catch (e) { try { normalizeCore(); } catch (e2) { } mode = db ? 'db' : 'local'; setSync('ok'); }
-  authed = checkSession();
+  if (!window.claude) SERVER = await ping();
+  if (SERVER) {
+    API.token = store.get('fsc-token') || ''; authed = !!API.token;
+    if (authed) await loadSafe(); else setSync('ok');
+  } else { await loadSafe(); authed = checkSession(); }
   if (!location.hash) location.hash = '#beranda';
   render();
-  // search box keeps its value after re-render
   if (ui.q && $('#q')) $('#q').dispatchEvent(new Event('input', { bubbles: true }));
 })();
