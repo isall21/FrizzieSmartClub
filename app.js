@@ -252,11 +252,51 @@ function ask(msg, yes, label = 'Ya, hapus') {
 const field = (label, input, hint) => `<div class="field"><label>${label}</label>${input}${hint ? `<small>${hint}</small>` : ''}</div>`;
 const opts = (arr, sel, empty) => (empty !== undefined ? `<option value="">${esc(empty)}</option>` : '') + arr.map(([v, l]) => `<option value="${esc(v)}"${v === sel ? ' selected' : ''}>${esc(l)}</option>`).join('');
 
+
+/* ===== login ===== */
+// Catatan: pemeriksaan ini berjalan di browser. Ia menutup tampilan aplikasi, tetapi perlindungan sesungguhnya
+// adalah akses ke halaman ini yang hanya terbuka untuk pemilik akun.
+const DEFAULT_AUTH = { user: 'frizziesmartclub', hash: 'bfb2ca5f10291e4b31555eb3848a947054dcb0160b4e23ffdf5bb512abf2a87c' };
+let authed = false, fails = 0;
+const authOf = () => settings().auth && settings().auth.hash ? settings().auth : DEFAULT_AUTH;
+async function sha(user, pw) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('frizzie|' + user.trim().toLowerCase() + '|' + pw));
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+const store = {
+  get: k => { try { return sessionStorage.getItem(k) || localStorage.getItem(k); } catch (e) { return null; } },
+  remembered: k => { try { return !!localStorage.getItem(k); } catch (e) { return false; } },
+  set: (k, v, keep) => { try { sessionStorage.setItem(k, v); if (keep) localStorage.setItem(k, v); else localStorage.removeItem(k); } catch (e) { } },
+  del: k => { try { sessionStorage.removeItem(k); localStorage.removeItem(k); } catch (e) { } }
+};
+function showLogin(msg) {
+  $('#login').innerHTML = `<div class="loginwrap"><form class="logincard" data-form="login" autocomplete="on"><img src="logo-brown.png" alt="Frizzie Smart Club"><h1>Masuk</h1><p class="muted" style="margin-bottom:18px">Frizzie Smart Club</p>
+  ${field('Username', '<input type="text" name="user" autocomplete="username" autocapitalize="none" required>')}
+  ${field('Password', '<input type="password" name="pw" autocomplete="current-password" required>')}
+  <label class="row" style="gap:8px;margin-bottom:14px"><input type="checkbox" name="keep" style="width:20px;height:20px;accent-color:var(--brand)"> Ingat saya di perangkat ini</label>
+  <p id="lerr" role="alert" style="color:var(--bad);font-weight:700;min-height:22px;margin-bottom:8px">${msg ? esc(msg) : ''}</p>
+  <button class="btn" type="submit" style="width:100%">Masuk</button></form></div>`;
+  document.body.classList.add('locked');
+  const f = $('#login input'); if (f) f.focus();
+}
+function hideLogin() { $('#login').innerHTML = ''; document.body.classList.remove('locked'); }
+async function doLogin(f) {
+  const user = (f.get('user') || '').toString(), pw = (f.get('pw') || '').toString(), a = authOf();
+  if (fails >= 3) await new Promise(r => setTimeout(r, Math.min(fails, 8) * 700));
+  let ok = false;
+  try { ok = user.trim().toLowerCase() === a.user.toLowerCase() && (await sha(user, pw)) === a.hash; }
+  catch (e) { showLogin('Browser ini tidak mendukung login. Gunakan Chrome, Safari, atau Edge terbaru.'); return; }
+  if (!ok) { fails++; showLogin('Username atau password salah.'); return; }
+  fails = 0; authed = true; store.set('fsc-auth', a.hash, !!f.get('keep')); hideLogin(); render();
+}
+const checkSession = () => store.get('fsc-auth') === authOf().hash;
+
 /* ===== router ===== */
 const NAV = [['beranda', 'Beranda', 'home'], ['siswa', 'Siswa', 'users'], ['absensi', 'Absensi', 'check'], ['tagihan', 'Tagihan', 'receipt'], ['jadwal', 'Jadwal', 'cal'], ['rapor', 'Laporan siswa', 'file'], ['nilai', 'Nilai & modul', 'star'], ['tutor', 'Tutor', 'user'], ['laporan', 'Keuangan', 'chart'], ['pengaturan', 'Pengaturan', 'gear']];
 const VIEWS = {};
 const route = () => { const r = location.hash.slice(1); return NAV.some(n => n[0] === r) ? r : 'beranda'; };
 function render() {
+  if (!authed) { showLogin(); return; }
   const r = route();
   $('#nav').innerHTML = NAV.map(([k, l, i]) => `<a href="#${k}" ${k === r ? 'aria-current="page"' : ''}>${ico(i)}${l}</a>`).join('');
   const prim = NAV.slice(0, 4);
@@ -437,6 +477,7 @@ VIEWS.pengaturan = () => {
     ${field('Template pesan laporan dan tagihan', `<textarea name="template" style="min-height:230px">${esc(s.template)}</textarea>`, 'Kata kunci: {ortu} {nama} {bulan} {lembaga} {kehadiran} {materi} {nilai} {catatan} {nominal} {rincian} {rekening}')}
     <div class="row"><button class="btn" type="submit">Simpan pengaturan</button><button class="btn ghost" type="button" data-act="resetTpl">Kembalikan template awal</button></div></form>
   <div class="grid" style="align-content:start">
+    <div class="card"><h2 style="margin-bottom:6px">Keamanan</h2><p class="muted small" style="margin-bottom:12px">Username saat ini: <b>${esc(authOf().user)}</b></p><div class="row"><button class="btn ghost" data-act="changePw">Ganti username / password</button><button class="btn ghost" data-act="logout">Keluar</button></div></div>
     <div class="card"><h2 style="margin-bottom:6px">Cadangan data</h2><p class="muted small" style="margin-bottom:12px">Simpan salinan data siswa, absensi, nilai, dan tagihan secara berkala.</p>
       <div class="row">${downloads ? '<button class="btn" data-act="backup">Unduh cadangan</button>' : ''}<button class="btn ghost" data-act="copyBackup">Salin data</button><button class="btn ghost" data-act="restore">Pulihkan</button></div></div>
     <div class="card"><h2 style="margin-bottom:6px">Hapus semua data</h2><p class="muted small" style="margin-bottom:12px">Menghapus seluruh siswa, tutor, absensi, nilai, dan tagihan. Tidak bisa dibatalkan.</p><button class="btn danger" data-act="wipe">Hapus semua data</button></div>
@@ -578,6 +619,8 @@ function shiftMonth(d) { const [y, m] = ui.month.split('-').map(Number); const x
 
 const ACT = {
   close: closeModal,
+  logout: () => { store.del('fsc-auth'); authed = false; closeModal(); render(); },
+  changePw: () => openModal('Ganti username dan password', `<form data-form="password">${field('Password saat ini', '<input type="password" name="cur" required autocomplete="current-password">')}${field('Username baru', `<input type="text" name="user" required autocapitalize="none" value="${esc(authOf().user)}">`)}${field('Password baru', '<input type="password" name="pw" required minlength="6" autocomplete="new-password">', 'Minimal 6 karakter.')}<div class="row"><button class="btn" type="submit">Simpan</button><button class="btn ghost" type="button" data-act="close">Batal</button></div></form>`),
   ovclose: (e) => { if (e.target.classList.contains('ov')) closeModal(); },
   askyes: () => { const f = ask.fn; closeModal(); f && f(); },
   more: () => openModal('Menu lainnya', `<div class="list">${NAV.slice(4).map(([k, l, i]) => `<a class="item" href="#${k}" style="text-decoration:none;color:inherit"><span style="color:var(--brand);display:flex;width:22px">${ico(i)}</span><b>${l}</b></a>`).join('')}</div>`),
@@ -624,6 +667,15 @@ async function wipeRemote() {
 }
 
 const FORMS = {
+  login(f) { return doLogin(f); },
+  async password(f) {
+    const a = authOf(), cur = (f.get('cur') || '').toString(), nu = (f.get('user') || '').toString().trim(), np = (f.get('pw') || '').toString();
+    if ((await sha(a.user, cur)) !== a.hash) { toast('Password saat ini salah'); return; }
+    if (!nu || np.length < 6) { toast('Username wajib diisi dan password minimal 6 karakter'); return; }
+    const keep = store.remembered('fsc-auth');
+    settings().auth = { user: nu, hash: await sha(nu, np) }; saveCore(); store.set('fsc-auth', settings().auth.hash, keep);
+    closeModal(); toast('Username dan password diperbarui');
+  },
   student(f, id) {
     const g = n => (f.get(n) || '').toString().trim();
     const slots = [1, 2, 3, 4, 5, 6, 0].filter(d => f.get('d' + d)).map(d => ({ day: d, time: g('t' + d) }));
@@ -809,6 +861,7 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal()
   $('#view').innerHTML = '<div class="empty"><img src="mark-brown.png" alt=""><p>Memuat data…</p></div>';
   setSync('saving');
   try { await load(); } catch (e) { try { normalizeCore(); } catch (e2) { } mode = db ? 'db' : 'local'; setSync('ok'); }
+  authed = checkSession();
   if (!location.hash) location.hash = '#beranda';
   render();
   // search box keeps its value after re-render
